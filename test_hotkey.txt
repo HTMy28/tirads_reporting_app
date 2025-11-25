@@ -1,0 +1,12 @@
+This is a test file to verify the AutoHotkey script is working.
+
+Try pressing Ctrl+Alt+T to launch the TI-RADS application.
+
+If you have CapsLock turned ON, you can also type: TIRADSTEMPGO
+
+The AutoHotkey script should:
+1. Check if TI-RADS is already running
+2. If yes, bring it to the front
+3. If no, launch the executable from: C:\projects\tirads_reporting_app\dist\tirads_app.exe
+
+Window title pattern it's looking for: "TI-RADS Builder.*Hebrew|TI-RADS|TIRADS|tirads"

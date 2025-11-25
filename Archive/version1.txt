@@ -1,0 +1,652 @@
+# TI-RADS Builder v0.1 — Hebrew, Offline, RTL-friendly output
+# Windows 11, Python 3.10+ (no external deps)
+# Features:
+#  - Add/edit/delete thyroid nodules on the fly
+#  - Hebrew-first report generation with RTL-friendly text
+#  - TR scoring with ADDITIVE echogenic foci
+#  - Sorting by Lobe (Right → Isthmus → Left), then TR desc, then max size desc
+#  - Dimensions normalized to cm; output with 1 decimal; input accepts cm or mm
+#  - Continuous numbering across all lobes
+#  - No "suspicion adjectives" (e.g., no "חשד גבוה"), only TR label + points
+#  - Gland-level Doppler note only (no per-nodule vascularity)
+#  - Hotkey integration prepared via AHK (launch & bring-to-front)
+#
+# Packaging suggestion (PowerShell, from this file directory):
+#   py -m pip install --upgrade pip
+#   py -m pip install pyinstaller
+#   py -m PyInstaller --noconsole --onefile --name TIRADS_Builder tirads_builder.py
+#
+# Save this file as: tirads_builder.py
+
+import tkinter as tk
+from tkinter import ttk, messagebox
+import re
+
+# ---------- Constants ----------
+LOBES_ORDER = ["אונה ימנית", "איסטמוס", "אונה שמאלית"]
+POLES = ["קוטב עליון", "בינ-קוטבי", "קוטב תחתון"]
+DEPTHS = ["קדמית", "אמצעית", "אחורית"]
+
+COMPOSITION_OPTIONS = [
+    ("ציסטי / כמעט ציסטי לחלוטין", 0),
+    ("ספוגי", 0),
+    ("מעורב - ציסטי וסולידי", 1),
+    ("סולידי / כמעט סולידי לחלוטין", 2),
+    ("לא ניתן לקבוע", 2),
+]
+ECHOGENICITY_OPTIONS = [
+    ("אנאקואי", 0),
+    ("היפראקוגני", 1),
+    ("איזואקוגני", 1),
+    ("היפואקוגני", 2),
+    ("היפואקוגני מאוד", 3),
+    ("לא ניתן לקבוע", 1),
+]
+SHAPE_OPTIONS = [
+    ("לא גבוה יותר מאשר רחבה", 0),
+    ("גבוה יותר מאשר רחבה", 3),
+]
+MARGINS_OPTIONS = [
+    ("חלקים", 0),
+    ("אינו מוגדר היטב", 0),
+    ("גבול לובולרי/לא סדיר", 2),
+    ("חדירה מחוץ לבלוטת התריס", 3),
+    ("לא ניתן לקבוע", 0),
+]
+# Echogenic foci — ADDITIVE
+FOCI_FIELDS = [
+    ("מוקדים אקוגניים מנוקדים/מיקרוקלציפקציות", 3, "micro"),
+    ("הסתיידויות היקפיות", 2, "peripheral"),
+    ("הסתיידויות מאקרוסקופיות", 1, "macro"),
+    ("ארטיפקטים גדולים של זנב שביט", 0, "comet"),
+]
+
+# ACR 2017 thresholds (cm) for follow-up / FNA
+THRESHOLDS = {
+    "TR3": {"FU": 1.5, "FNA": 2.5},
+    "TR4": {"FU": 1.0, "FNA": 1.5},
+    "TR5": {"FU": 0.5, "FNA": 1.0},
+}
+
+# ---------- Helpers ----------
+
+def parse_dim_to_cm(text: str) -> float:
+    """Parse dimension string like '12', '1.2', '12mm', '1.2 cm', '12 מ"מ' → cm float.
+    Defaults to cm if no unit. Commas are accepted as decimal separators.
+    Returns 0.0 if invalid.
+    """
+    if not text:
+        return 0.0
+    s = text.strip().lower().replace(" ", "")
+    s = s.replace(",", ".")
+    # Hebrew mm/cm tokens
+    s = s.replace("מ\"מ", "mm").replace("ממ", "mm").replace("ס\"מ", "cm")
+    match = re.match(r"^([0-9]*\.?[0-9]+)(mm|cm)?$", s)
+    if not match:
+        return 0.0
+    val = float(match.group(1))
+    unit = match.group(2) or "cm"
+    if unit == "mm":
+        return round(val / 10.0, 3)
+    return round(val, 3)
+
+
+def fmt_cm(val: float) -> str:
+    try:
+        return f"{val:.1f}"
+    except Exception:
+        return "0.0"
+
+
+def heb_mul_sign() -> str:
+    return "×"  # multiplication sign
+
+
+def dash_sep() -> str:
+    return "—"  # long dash for readability
+
+
+# ---------- Data Classes ----------
+class Nodule:
+    def __init__(self, idx: int):
+        self.idx = idx  # continuous numbering across exam
+        self.lobe = LOBES_ORDER[0]
+        self.pole = POLES[1]
+        self.depth = DEPTHS[1]
+        self.free_loc = ""  # free-text location add-on
+        self.d1_cm = 0.0
+        self.d2_cm = 0.0
+        self.d3_cm = 0.0
+        self.comp_label, self.comp_pts = COMPOSITION_OPTIONS[0]
+        self.echo_label, self.echo_pts = ECHOGENICITY_OPTIONS[2]  # default mid
+        self.shape_label, self.shape_pts = SHAPE_OPTIONS[0]
+        self.margins_label, self.margins_pts = MARGINS_OPTIONS[0]
+        # foci flags
+        self.foci = {key: False for _, _, key in FOCI_FIELDS}
+
+    def max_dim(self) -> float:
+        return max(self.d1_cm, self.d2_cm, self.d3_cm)
+
+    def foci_points(self) -> int:
+        pts = 0
+        for label, p, key in FOCI_FIELDS:
+            if self.foci.get(key, False):
+                pts += p
+        return pts
+
+    def total_points(self) -> int:
+        return int(self.comp_pts + self.echo_pts + self.shape_pts + self.margins_pts + self.foci_points())
+
+    def tr_label(self) -> str:
+        pts = self.total_points()
+        if pts == 0:
+            return "TR1"
+        if pts == 2:
+            return "TR2"
+        if pts == 3:
+            return "TR3"
+        if 4 <= pts <= 6:
+            return "TR4"
+        return "TR5"
+
+    def location_string(self) -> str:
+        base = f"{self.pole}, {self.depth}"
+        if self.free_loc.strip():
+            base += f", {self.free_loc.strip()}"
+        return base
+
+    def dims_string(self) -> str:
+        parts = [fmt_cm(self.d1_cm), fmt_cm(self.d2_cm), fmt_cm(self.d3_cm)]
+        return f"{parts[0]} {heb_mul_sign()} {parts[1]} {heb_mul_sign()} {parts[2]} ס\"מ"
+
+    def points_breakdown(self) -> str:
+        # No adjectives like "חשד גבוה". Just category + total points.
+        parts = []
+        parts.append(f"הרכב: {self.comp_label} ({self.comp_pts})")
+        parts.append(f"אקוגניות: {self.echo_label} ({self.echo_pts})")
+        parts.append(f"צורה: {self.shape_label} ({self.shape_pts})")
+        parts.append(f"גבולות: {self.margins_label} ({self.margins_pts})")
+        foci_list = []
+        for label, p, key in FOCI_FIELDS:
+            if self.foci.get(key, False):
+                foci_list.append(f"{label} ({p})")
+        if foci_list:
+            parts.append("מוקדים אקוגניים: " + ", ".join(foci_list))
+        else:
+            parts.append("מוקדים אקוגניים: ללא (0)")
+        return "\n".join(parts)
+
+
+class ExamModel:
+    def __init__(self):
+        self.has_prior = False
+        self.parenchyma_hetero = False  # False = תקין, True = הטרוגני
+        self.right = [0.0, 0.0, 0.0]  # L, W, AP (cm)
+        self.left = [0.0, 0.0, 0.0]
+        self.isthmus = 0.0
+        self.doppler_normal = True
+        self.any_prior_fna = False  # toggle to show global note
+        self.nodules = []  # list[Nodule]
+        self._counter = 1
+
+    def add_nodule(self) -> Nodule:
+        n = Nodule(self._counter)
+        self._counter += 1
+        self.nodules.append(n)
+        return n
+
+    def delete_nodule(self, idx: int):
+        self.nodules = [n for n in self.nodules if n.idx != idx]
+
+    def sort_for_output(self):
+        # Sort by lobe order, then TR desc, then max size desc
+        def lobe_key(n: Nodule):
+            return LOBES_ORDER.index(n.lobe)
+        def tr_rank(n: Nodule):
+            # Higher TR first
+            tr = n.tr_label()
+            order = {"TR5": 5, "TR4": 4, "TR3": 3, "TR2": 2, "TR1": 1}
+            return -order.get(tr, 0)
+        def size_key(n: Nodule):
+            return -n.max_dim()
+        self.nodules.sort(key=lambda n: (lobe_key(n), tr_rank(n), size_key(n), n.idx))
+
+
+# ---------- UI ----------
+class NoduleEditor(tk.Toplevel):
+    def __init__(self, master, nodule: Nodule, on_save):
+        super().__init__(master)
+        self.title("עריכת קשרית TI-RADS")
+        self.nodule = nodule
+        self.on_save = on_save
+        self.resizable(False, False)
+        self.grab_set()
+
+        pad = 6
+        # Lobe, pole, depth, free text
+        row = 0
+        ttk.Label(self, text="אונה:").grid(row=row, column=0, sticky="e", padx=pad, pady=pad)
+        self.lobe_var = tk.StringVar(value=self.nodule.lobe)
+        ttk.Combobox(self, textvariable=self.lobe_var, values=LOBES_ORDER, state="readonly", width=18).grid(row=row, column=1, sticky="w")
+
+        ttk.Label(self, text="מיקום (קוטב):").grid(row=row, column=2, sticky="e", padx=pad)
+        self.pole_var = tk.StringVar(value=self.nodule.pole)
+        ttk.Combobox(self, textvariable=self.pole_var, values=POLES, state="readonly", width=18).grid(row=row, column=3, sticky="w")
+
+        row += 1
+        ttk.Label(self, text="עומק:").grid(row=row, column=0, sticky="e", padx=pad, pady=pad)
+        self.depth_var = tk.StringVar(value=self.nodule.depth)
+        ttk.Combobox(self, textvariable=self.depth_var, values=DEPTHS, state="readonly", width=18).grid(row=row, column=1, sticky="w")
+
+        ttk.Label(self, text="תיאור חופשי:").grid(row=row, column=2, sticky="e", padx=pad)
+        self.free_var = tk.StringVar(value=self.nodule.free_loc)
+        ttk.Entry(self, textvariable=self.free_var, width=22).grid(row=row, column=3, sticky="w")
+
+        # Dimensions
+        row += 1
+        ttk.Label(self, text="מידות (קלט cm/mm, פלט cm):").grid(row=row, column=0, columnspan=4, sticky="w", padx=pad, pady=(pad, 0))
+        row += 1
+        ttk.Label(self, text="D1:").grid(row=row, column=0, sticky="e", padx=pad)
+        self.d1_var = tk.StringVar(value=str(self.nodule.d1_cm))
+        ttk.Entry(self, textvariable=self.d1_var, width=10).grid(row=row, column=1, sticky="w")
+        ttk.Label(self, text="D2:").grid(row=row, column=2, sticky="e")
+        self.d2_var = tk.StringVar(value=str(self.nodule.d2_cm))
+        ttk.Entry(self, textvariable=self.d2_var, width=10).grid(row=row, column=3, sticky="w")
+
+        row += 1
+        ttk.Label(self, text="D3:").grid(row=row, column=0, sticky="e", padx=pad)
+        self.d3_var = tk.StringVar(value=str(self.nodule.d3_cm))
+        ttk.Entry(self, textvariable=self.d3_var, width=10).grid(row=row, column=1, sticky="w")
+
+        # Feature dropdowns
+        row += 1
+        ttk.Label(self, text="הרכב:").grid(row=row, column=0, sticky="e", padx=pad, pady=(pad, 0))
+        self.comp_var = tk.StringVar(value=self.nodule.comp_label)
+        ttk.Combobox(self, textvariable=self.comp_var, values=[l for l, _ in COMPOSITION_OPTIONS], state="readonly", width=28).grid(row=row, column=1, sticky="w")
+
+        ttk.Label(self, text="אקוגניות:").grid(row=row, column=2, sticky="e", padx=pad)
+        self.echo_var = tk.StringVar(value=self.nodule.echo_label)
+        ttk.Combobox(self, textvariable=self.echo_var, values=[l for l, _ in ECHOGENICITY_OPTIONS], state="readonly", width=28).grid(row=row, column=3, sticky="w")
+
+        row += 1
+        ttk.Label(self, text="צורה:").grid(row=row, column=0, sticky="e", padx=pad)
+        self.shape_var = tk.StringVar(value=self.nodule.shape_label)
+        ttk.Combobox(self, textvariable=self.shape_var, values=[l for l, _ in SHAPE_OPTIONS], state="readonly", width=28).grid(row=row, column=1, sticky="w")
+
+        ttk.Label(self, text="גבולות:").grid(row=row, column=2, sticky="e", padx=pad)
+        self.margins_var = tk.StringVar(value=self.nodule.margins_label)
+        ttk.Combobox(self, textvariable=self.margins_var, values=[l for l, _ in MARGINS_OPTIONS], state="readonly", width=28).grid(row=row, column=3, sticky="w")
+
+        # Echogenic foci (additive)
+        row += 1
+        ttk.Label(self, text="מוקדים אקוגניים (אדיטיבי):").grid(row=row, column=0, sticky="w", padx=pad, pady=(pad, 0))
+        row += 1
+        self.foci_vars = {}
+        ccol = 0
+        for label, pts, key in FOCI_FIELDS:
+            var = tk.BooleanVar(value=self.nodule.foci.get(key, False))
+            self.foci_vars[key] = var
+            ttk.Checkbutton(self, text=f"{label} (+{pts})", variable=var).grid(row=row, column=ccol, sticky="w", padx=pad)
+            ccol += 1
+            if ccol > 3:
+                ccol = 0
+                row += 1
+        row += 1
+
+        # Live score display
+        self.score_lbl = ttk.Label(self, text="")
+        self.score_lbl.grid(row=row, column=0, columnspan=4, sticky="w", padx=pad, pady=(pad, 0))
+
+        row += 1
+        btns = ttk.Frame(self)
+        btns.grid(row=row, column=0, columnspan=4, sticky="ew", pady=(pad, pad))
+        ttk.Button(btns, text="שמירה", command=self.save).pack(side="right", padx=4)
+        ttk.Button(btns, text="ביטול", command=self.destroy).pack(side="right")
+
+        # Bind updates
+        for v in (self.lobe_var, self.pole_var, self.depth_var, self.free_var,
+                  self.comp_var, self.echo_var, self.shape_var, self.margins_var,
+                  self.d1_var, self.d2_var, self.d3_var):
+            v.trace_add("write", lambda *args: self.update_score())
+        for var in self.foci_vars.values():
+            var.trace_add("write", lambda *args: self.update_score())
+
+        self.update_score()
+
+    def update_score(self):
+        # Temp apply to compute live score
+        comp_label = self.comp_var.get()
+        comp_pts = next(p for (l, p) in COMPOSITION_OPTIONS if l == comp_label)
+        echo_label = self.echo_var.get()
+        echo_pts = next(p for (l, p) in ECHOGENICITY_OPTIONS if l == echo_label)
+        shape_label = self.shape_var.get()
+        shape_pts = next(p for (l, p) in SHAPE_OPTIONS if l == shape_label)
+        margins_label = self.margins_var.get()
+        margins_pts = next(p for (l, p) in MARGINS_OPTIONS if l == margins_label)
+        foci_pts = 0
+        for label, p, key in FOCI_FIELDS:
+            if self.foci_vars[key].get():
+                foci_pts += p
+        total = comp_pts + echo_pts + shape_pts + margins_pts + foci_pts
+        tr = "TR1" if total == 0 else ("TR2" if total == 2 else ("TR3" if total == 3 else ("TR4" if 4 <= total <= 6 else "TR5")))
+        try:
+            d1 = parse_dim_to_cm(self.d1_var.get())
+            d2 = parse_dim_to_cm(self.d2_var.get())
+            d3 = parse_dim_to_cm(self.d3_var.get())
+            mx = max(d1, d2, d3)
+        except Exception:
+            mx = 0.0
+        self.score_lbl.config(text=f"סה""כ נקודות: {total} | {tr} | קוטר מרבי: {fmt_cm(mx)} ס\"מ")
+
+    def save(self):
+        n = self.nodule
+        n.lobe = self.lobe_var.get()
+        n.pole = self.pole_var.get()
+        n.depth = self.depth_var.get()
+        n.free_loc = self.free_var.get()
+        n.d1_cm = parse_dim_to_cm(self.d1_var.get())
+        n.d2_cm = parse_dim_to_cm(self.d2_var.get())
+        n.d3_cm = parse_dim_to_cm(self.d3_var.get())
+        # dropdowns
+        n.comp_label, n.comp_pts = next((l, p) for (l, p) in COMPOSITION_OPTIONS if l == self.comp_var.get())
+        n.echo_label, n.echo_pts = next((l, p) for (l, p) in ECHOGENICITY_OPTIONS if l == self.echo_var.get())
+        n.shape_label, n.shape_pts = next((l, p) for (l, p) in SHAPE_OPTIONS if l == self.shape_var.get())
+        n.margins_label, n.margins_pts = next((l, p) for (l, p) in MARGINS_OPTIONS if l == self.margins_var.get())
+        # foci
+        for _, _, key in FOCI_FIELDS:
+            n.foci[key] = bool(self.foci_vars[key].get())
+        if callable(self.on_save):
+            self.on_save(n)
+        self.destroy()
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("TI-RADS Builder — Hebrew")
+        self.geometry("980x720")
+        self.minsize(920, 640)
+        self.model = ExamModel()
+
+        self.build_ui()
+
+    def build_ui(self):
+        pad = 8
+        # ---- Exam Header ----
+        header = ttk.Label(self, text="בדיקת סונר מכוונת לבלוטת התריס:", font=("Segoe UI", 12, "bold"))
+        header.pack(anchor="w", padx=pad, pady=(pad, 2))
+        sep_line = ttk.Label(self, text="========================", font=("Consolas", 10))
+        sep_line.pack(anchor="w", padx=pad, pady=(0, pad))
+
+        # ---- Controls Frame ----
+        top = ttk.Frame(self)
+        top.pack(fill="x", padx=pad)
+
+        # Prior toggle
+        self.has_prior_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text="יש בדיקה קודמת", variable=self.has_prior_var).grid(row=0, column=0, sticky="w", padx=pad)
+
+        # Parenchyma
+        self.hetero_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text="מרקם הטרוגני", variable=self.hetero_var).grid(row=0, column=1, sticky="w", padx=pad)
+
+        # Doppler
+        self.dopp_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(top, text="צביעת דופלר תקינה, ללא הפרמיה (ברירת מחדל)", variable=self.dopp_var).grid(row=0, column=2, sticky="w", padx=pad)
+
+        # Prior FNA note
+        self.prior_fna_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text="קיימת קשרית/ות עם FNA קודם (להציג הסתייגות ACR)", variable=self.prior_fna_var).grid(row=0, column=3, sticky="w", padx=pad)
+
+        # Gland sizes
+        sizes = ttk.LabelFrame(self, text="מידות בלוטה (ס""מ)")
+        sizes.pack(fill="x", padx=pad, pady=(pad, 0))
+        self.rL = tk.StringVar(); self.rW = tk.StringVar(); self.rAP = tk.StringVar()
+        self.lL = tk.StringVar(); self.lW = tk.StringVar(); self.lAP = tk.StringVar()
+        self.isth = tk.StringVar()
+
+        ttk.Label(sizes, text="אונה ימנית L×W×AP:").grid(row=0, column=0, sticky="e", padx=pad, pady=pad)
+        ttk.Entry(sizes, textvariable=self.rL, width=6).grid(row=0, column=1)
+        ttk.Label(sizes, text=heb_mul_sign()).grid(row=0, column=2)
+        ttk.Entry(sizes, textvariable=self.rW, width=6).grid(row=0, column=3)
+        ttk.Label(sizes, text=heb_mul_sign()).grid(row=0, column=4)
+        ttk.Entry(sizes, textvariable=self.rAP, width=6).grid(row=0, column=5)
+
+        ttk.Label(sizes, text="אונה שמאלית L×W×AP:").grid(row=0, column=6, sticky="e", padx=pad)
+        ttk.Entry(sizes, textvariable=self.lL, width=6).grid(row=0, column=7)
+        ttk.Label(sizes, text=heb_mul_sign()).grid(row=0, column=8)
+        ttk.Entry(sizes, textvariable=self.lW, width=6).grid(row=0, column=9)
+        ttk.Label(sizes, text=heb_mul_sign()).grid(row=0, column=10)
+        ttk.Entry(sizes, textvariable=self.lAP, width=6).grid(row=0, column=11)
+
+        ttk.Label(sizes, text="איסטמוס (עובי):").grid(row=0, column=12, sticky="e", padx=pad)
+        ttk.Entry(sizes, textvariable=self.isth, width=6).grid(row=0, column=13)
+
+        # ---- Nodules section ----
+        band = ttk.Frame(self)
+        band.pack(fill="both", expand=True, padx=pad, pady=(pad, 0))
+
+        # Left: nodules list
+        left = ttk.Frame(band)
+        left.pack(side="left", fill="both", expand=True)
+        ttk.Label(left, text="קשריות (מספור רציף)").pack(anchor="w")
+        self.listbox = tk.Listbox(left, activestyle="dotbox")
+        self.listbox.pack(fill="both", expand=True)
+
+        # Right: actions
+        right = ttk.Frame(band)
+        right.pack(side="right", fill="y")
+
+        ttk.Button(right, text="הוסף קשרית", command=self.add_nodule).pack(fill="x", pady=4)
+        ttk.Button(right, text="ערוך קשרית", command=self.edit_selected).pack(fill="x", pady=4)
+        ttk.Button(right, text="מחק קשרית", command=self.delete_selected).pack(fill="x", pady=4)
+        ttk.Button(right, text="מיין (לפי אונה→TR→קוטר)", command=self.sort_list).pack(fill="x", pady=4)
+        ttk.Button(right, text="יצירת דוח → העתקה ל-Clipboard", command=self.generate_report).pack(fill="x", pady=(12,4))
+
+        # Status
+        self.status = ttk.Label(self, text="")
+        self.status.pack(fill="x", padx=pad, pady=(2, pad))
+
+        # Keyboard shortcuts
+        self.bind("<Control-g>", lambda e: self.generate_report())
+        self.bind("<Control-n>", lambda e: self.add_nodule())
+        self.bind("<Delete>", lambda e: self.delete_selected())
+
+    # ---- Actions ----
+    def add_nodule(self):
+        n = self.model.add_nodule()
+        def on_save(nn):
+            self.refresh_list()
+        NoduleEditor(self, n, on_save)
+
+    def get_selected_nodule(self):
+        sel = self.listbox.curselection()
+        if not sel:
+            return None
+        idx = sel[0]
+        if idx < 0 or idx >= len(self.model.nodules):
+            return None
+        return self.model.nodules[idx]
+
+    def edit_selected(self):
+        n = self.get_selected_nodule()
+        if not n:
+            messagebox.showinfo("TI-RADS", "בחר קשרית לעריכה")
+            return
+        def on_save(nn):
+            self.refresh_list()
+        NoduleEditor(self, n, on_save)
+
+    def delete_selected(self):
+        n = self.get_selected_nodule()
+        if not n:
+            return
+        if messagebox.askyesno("מחיקה", f"למחוק קשרית {n.idx}?"):
+            self.model.delete_nodule(n.idx)
+            self.refresh_list()
+
+    def sort_list(self):
+        self.model.sort_for_output()
+        self.refresh_list()
+
+    def refresh_list(self):
+        self.listbox.delete(0, tk.END)
+        # Display as: "#3 | אונה ימנית | 1.3 ס"מ | TR5"
+        for n in self.model.nodules:
+            mx = fmt_cm(n.max_dim())
+            self.listbox.insert(tk.END, f"#{n.idx} | {n.lobe} | {mx} ס\"מ | {n.tr_label()}")
+
+    def generate_report(self):
+        # Pull header fields into model
+        self.model.has_prior = bool(self.has_prior_var.get())
+        self.model.parenchyma_hetero = bool(self.hetero_var.get())
+        self.model.doppler_normal = bool(self.dopp_var.get())
+        self.model.any_prior_fna = bool(self.prior_fna_var.get())
+        try:
+            self.model.right = [parse_dim_to_cm(self.rL.get()), parse_dim_to_cm(self.rW.get()), parse_dim_to_cm(self.rAP.get())]
+            self.model.left = [parse_dim_to_cm(self.lL.get()), parse_dim_to_cm(self.lW.get()), parse_dim_to_cm(self.lAP.get())]
+            self.model.isthmus = parse_dim_to_cm(self.isth.get())
+        except Exception:
+            pass
+
+        # Sort for output sections
+        self.model.sort_for_output()
+
+        lines = []
+        # Title already shown in UI; replicate for output
+        lines.append("בדיקת סונר מכוונת לבלוטת התריס:")
+        lines.append("========================")
+
+        if not self.model.has_prior:
+            lines.append("אין בידינו בדיקות קודמות להשוואה.")
+        else:
+            lines.append("שינוי מבדיקה קודמת:")
+            lines.append("ללא שינוי מהותי בגודל או במאפיינים בהשוואה לבדיקה קודמת.")
+        lines.append("")
+
+        # Parenchyma
+        if not self.model.parenchyma_hetero:
+            lines.append("בלוטת התריס במיקום ומרקם תקינים.")
+        else:
+            lines.append("בלוטת התריס במיקום תקין.")
+            lines.append("אונות הבלוטה מראות מרקם הטרוגני.")
+        lines.append("")
+
+        # Sizes and Doppler wording per your IF-3 logic
+        rL, rW, rAP = self.model.right
+        lL, lW, lAP = self.model.left
+        W = self.model.isthmus
+
+        # Always print dimensions if given (and doppler note if checked)
+        lines.append(f"מימדי האונה הימנית: {fmt_cm(rL)} {heb_mul_sign()} {fmt_cm(rW)} {heb_mul_sign()} {fmt_cm(rAP)} ס\"מ.")
+        if self.model.doppler_normal:
+            lines[-1] += " צביעת דופלר תקינה, ללא הפרמיה."
+        lines.append(f"מימדי האונה השמאלית: {fmt_cm(lL)} {heb_mul_sign()} {fmt_cm(lW)} {heb_mul_sign()} {fmt_cm(lAP)} ס\"מ.")
+        if self.model.doppler_normal:
+            lines[-1] += " צביעת דופלר תקינה, ללא הפרמיה."
+        lines.append(f"האיסטמוס בעובי כ-{fmt_cm(W)} ס\"מ.")
+        if self.model.doppler_normal:
+            lines[-1] += " צביעת דופלר תקינה, ללא הפרמיה."
+        lines.append("")
+
+        # Focal findings
+        if len(self.model.nodules) == 0:
+            lines.append("אין עדות לממצא פוקלי בבלוטת התריס.")
+            lines.append("")
+            lines.append("לא הודגם ממצא החשוד לאדנומה של בלוטת הפראתירואיד.")
+            lines.append("אין עדות ללמפאדנופתיה או לממצא פוקלי ברקמות הרכות בצוואר בגובה הנסרק.")
+            lines.append("בלוטת הרוק משני הצדדים הודגמו במראה תקין ללא עדות לאבנים וללא עדות להרחבה של צינורות הרוק.")
+        else:
+            if len(self.model.nodules) > 1:
+                lines.append("הודגמו מספר קשריות בבלוטת התריס:")
+            else:
+                lines.append("הודגמה קשרית אחת בבלוטת התריס:")
+            lines.append("========================")
+
+            # Group by lobe for printing
+            for lobe in LOBES_ORDER:
+                loben = [n for n in self.model.nodules if n.lobe == lobe]
+                if not loben:
+                    continue
+                lines.append(lobe)
+                lines.append("----------")
+                for n in loben:
+                    # Head line: "קשרית 1 — <loc> — dims"
+                    head = f"קשרית {n.idx} {dash_sep()} {n.location_string()} {dash_sep()} {n.dims_string()}"
+                    lines.append(head)
+                    # Breakdown lines
+                    lines.append(n.points_breakdown())
+                    # TR only (no suspicion adjective)
+                    lines.append(f"TI-RADS: {n.tr_label()} (סה""כ {n.total_points()} נק').")
+                    # Recommendation per ACR thresholds
+                    rec = self.recommendation_for(n)
+                    if rec:
+                        lines.append(rec)
+                    lines.append("")
+
+        # Summary / Recommendations Section
+        lines.append("סיכום והמלצות:")
+        lines.append("==========")
+        if len(self.model.nodules) == 0:
+            lines.append("אין ממצאים פוקליים בבלוטת התריס.")
+        else:
+            for n in self.model.nodules:
+                mx = fmt_cm(n.max_dim())
+                act = self.recommendation_short(n)
+                if act:
+                    lines.append(f"קשרית {n.idx} ({n.tr_label()}, {mx} ס\"מ): {act}")
+                else:
+                    lines.append(f"קשרית {n.idx} ({n.tr_label()}, {mx} ס\"מ): אין צורך במעקב לפי 2017 ACR TI-RADS.")
+
+        if self.model.any_prior_fna:
+            lines.append("")
+            lines.append("ההמלצות למעקב לפי 2017 ACR TI-RADS אינן חלות על קשריות שעברו דגימת FNA, המשך המעקב הינו לפי שיקול הרופא המטפל.")
+
+        # Copy to clipboard
+        text = "\n".join(lines)
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update()  # keep
+            self.status.config(text="הדוח נוצר והועתק ל-Clipboard.")
+            messagebox.showinfo("TI-RADS", "הדוח הועתק ללוח. הדבק (Ctrl+V) בתבנית הדיווח שלך.")
+        except Exception as e:
+            messagebox.showerror("שגיאה", f"נכשלה העתקה ללוח:\n{e}")
+
+    def recommendation_for(self, n: Nodule) -> str:
+        """Full sentence per nodule (Hebrew), based on thresholds."""
+        tr = n.tr_label()
+        mx = n.max_dim()
+        if tr in ("TR1", "TR2"):
+            return "אין צורך במעקב לפי ACR TI-RADS 2017."
+        rules = THRESHOLDS.get(tr)
+        if not rules:
+            return ""
+        fu_th = rules["FU"]; fna_th = rules["FNA"]
+        if mx >= fna_th:
+            return "המלצה: לשקול FNA לפי 2017 ACR TI-RADS."
+        elif mx >= fu_th:
+            return "מומלץ מעקב סונוגרפי לפי 2017 ACR TI-RADS."  # אינטרוולים לא מפורטים בגרסה זו
+        else:
+            return "אין צורך במעקב לפי ACR TI-RADS 2017."
+
+    def recommendation_short(self, n: Nodule) -> str:
+        tr = n.tr_label()
+        mx = n.max_dim()
+        if tr in ("TR1", "TR2"):
+            return "אין צורך במעקב לפי 2017 ACR TI-RADS."
+        rules = THRESHOLDS.get(tr)
+        if not rules:
+            return ""
+        fu_th = rules["FU"]; fna_th = rules["FNA"]
+        if mx >= fna_th:
+            return "מומלץ FNA לפי 2017 ACR TI-RADS."
+        elif mx >= fu_th:
+            return "מומלץ מעקב סונוגרפי לפי 2017 ACR TI-RADS."
+        else:
+            return "אין צורך במעקב לפי 2017 ACR TI-RADS."
+
+
+if __name__ == "__main__":
+    app = App()
+    app.mainloop()
